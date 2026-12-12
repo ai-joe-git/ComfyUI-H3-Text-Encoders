@@ -20,6 +20,17 @@ LOCAL_KEYS_DIR = Path(__file__).resolve().parent / "keys"
 _KEY_CACHE: Dict[Tuple[str, float], PlatosKey] = {}
 _LORA_CACHE: Dict[Tuple[str, float], Tuple[Dict[str, Tuple[torch.Tensor, torch.Tensor]], float]] = {}
 _VIS_LORA_CACHE: Dict[Tuple[str, float], Tuple[Dict[str, Tuple[torch.Tensor, torch.Tensor]], float]] = {}
+
+# The bundled LoRA tensors live on the host and the hooks used to re-convert them
+# on every forward. `lora_cache` keeps at most one converted copy per module on
+# the object that owns the text encoder, so it dies with the model. Set
+# RIVERFIELD_TE_LORA_CACHE=0 to restore the old per-forward conversion.
+from . import lora_cache as _lora_cache
+
+_TE_LORA_CACHE_ENABLED = _lora_cache.enabled_from_env(os.environ.get("RIVERFIELD_TE_LORA_CACHE"))
+_TE_LORA_STATS = os.environ.get("RIVERFIELD_TE_LORA_STATS") == "1"
+_TE_LORA_CACHE_ATTR = "_riverfield_te_lora_device_cache"
+_VIS_LORA_CACHE_ATTR = "_riverfield_vis_lora_device_cache"
 _VISION_CACHE: Dict[Tuple[str, float], Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
 _QWEN_TARGET_TOK: List[Any] = [None]
 _H3_TOKEN0_SINK_CACHE: List[Optional[torch.Tensor]] = [None]
@@ -205,12 +216,37 @@ def _load_te_lora_pairs(path: Path) -> Tuple[Dict[str, Tuple[torch.Tensor, torch
     return pairs, scale
 
 
+def _lora_delta_hook(a_cpu: torch.Tensor, b_cpu: torch.Tensor, sc: float,
+                     cache: Any, key: str, generation: Any):
+    """Forward hook adding ``sc * (x @ A^T) @ B^T`` to a module output.
+
+    ``cache`` is a :class:`lora_cache.LoraDeviceCache` (or None to reproduce the
+    historical per-call conversion). The cached tensors are read-only and
+    ``F.linear`` never mutates its inputs, so reuse is numerically identical to
+    converting again.
+    """
+    import torch.nn.functional as _F
+
+    def _hook(_mod, inputs, output):
+        if not inputs or not isinstance(inputs[0], torch.Tensor) or not isinstance(output, torch.Tensor):
+            return output
+        x = inputs[0]
+        if cache is None:
+            a_dev = a_cpu.to(device=x.device, dtype=x.dtype)
+            b_dev = b_cpu.to(device=x.device, dtype=x.dtype)
+        else:
+            a_dev, b_dev = cache.get(key, generation, a_cpu, b_cpu, x.device, x.dtype)
+        delta = _F.linear(_F.linear(x, a_dev), b_dev) * sc
+        return output + delta.to(dtype=output.dtype)
+
+    return _hook
+
+
 def _apply_te_lora_hooks(root_module: Any, lora_pairs: Dict[str, Tuple[torch.Tensor, torch.Tensor]], scale: float):
     """Context manager that temporarily applies bundled TE LoRA via forward hooks.
     Works identically on bf16, fp16, fp8_scaled, int8_convrot, w4a8, and nvfp4 without dequantizing base weights.
     """
     from contextlib import contextmanager
-    import torch.nn.functional as _F
 
     @contextmanager
     def _ctx():
@@ -218,6 +254,13 @@ def _apply_te_lora_hooks(root_module: Any, lora_pairs: Dict[str, Tuple[torch.Ten
             yield
             return
         skip_parts = ("vision_model", "audio_model", "visual", "vision_tower", "audio_tower")
+        generation = id(lora_pairs)
+        cache = (
+            _lora_cache.attach(root_module, _TE_LORA_CACHE_ATTR, "te")
+            if (_TE_LORA_CACHE_ENABLED and lora_pairs) else None
+        )
+        if _TE_LORA_STATS and cache is not None:
+            print(f"[Plato's Key] TE LoRA device cache: {cache.stats()}")
         handles = []
         for full_name, mod in root_module.named_modules():
             if any(sp in full_name for sp in skip_parts):
@@ -233,19 +276,9 @@ def _apply_te_lora_hooks(root_module: Any, lora_pairs: Dict[str, Tuple[torch.Ten
             if matched is None:
                 continue
             a_cpu, b_cpu = matched
-
-            def _make_hook(a_t, b_t, sc):
-                def _hook(_mod, inputs, output):
-                    if not inputs or not isinstance(inputs[0], torch.Tensor) or not isinstance(output, torch.Tensor):
-                        return output
-                    x = inputs[0]
-                    a_dev = a_t.to(device=x.device, dtype=x.dtype)
-                    b_dev = b_t.to(device=x.device, dtype=x.dtype)
-                    delta = _F.linear(_F.linear(x, a_dev), b_dev) * sc
-                    return output + delta.to(dtype=output.dtype)
-                return _hook
-
-            handles.append(mod.register_forward_hook(_make_hook(a_cpu, b_cpu, scale)))
+            handles.append(mod.register_forward_hook(
+                _lora_delta_hook(a_cpu, b_cpu, scale, cache, full_name, generation)
+            ))
         try:
             yield
         finally:
@@ -293,7 +326,6 @@ def _load_vis_lora_pairs(path: Path) -> Tuple[Dict[str, Tuple[torch.Tensor, torc
 def _apply_vis_lora_hooks(root_module: Any, vis_lora_pairs: Dict[str, Tuple[torch.Tensor, torch.Tensor]], scale: float):
     """Context manager that temporarily applies bundled Vision Tower LoRA via forward hooks (vision modules only)."""
     from contextlib import contextmanager
-    import torch.nn.functional as _F
 
     @contextmanager
     def _ctx():
@@ -301,6 +333,11 @@ def _apply_vis_lora_hooks(root_module: Any, vis_lora_pairs: Dict[str, Tuple[torc
             yield
             return
         vis_parts = ("visual", "vision_model", "vision_tower", "multi_modal_projector")
+        generation = id(vis_lora_pairs)
+        cache = (
+            _lora_cache.attach(root_module, _VIS_LORA_CACHE_ATTR, "vision")
+            if (_TE_LORA_CACHE_ENABLED and vis_lora_pairs) else None
+        )
         handles = []
         for full_name, mod in root_module.named_modules():
             if not any(vp in full_name for vp in vis_parts):
@@ -316,19 +353,9 @@ def _apply_vis_lora_hooks(root_module: Any, vis_lora_pairs: Dict[str, Tuple[torc
             if matched is None:
                 continue
             a_cpu, b_cpu = matched
-
-            def _make_hook(a_t, b_t, sc):
-                def _hook(_mod, inputs, output):
-                    if not inputs or not isinstance(inputs[0], torch.Tensor) or not isinstance(output, torch.Tensor):
-                        return output
-                    x = inputs[0]
-                    a_dev = a_t.to(device=x.device, dtype=x.dtype)
-                    b_dev = b_t.to(device=x.device, dtype=x.dtype)
-                    delta = _F.linear(_F.linear(x, a_dev), b_dev) * sc
-                    return output + delta.to(dtype=output.dtype)
-                return _hook
-
-            handles.append(mod.register_forward_hook(_make_hook(a_cpu, b_cpu, scale)))
+            handles.append(mod.register_forward_hook(
+                _lora_delta_hook(a_cpu, b_cpu, scale, cache, full_name, generation)
+            ))
         try:
             yield
         finally:
