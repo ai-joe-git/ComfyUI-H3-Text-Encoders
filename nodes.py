@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -214,6 +215,42 @@ def _load_te_lora_pairs(path: Path) -> Tuple[Dict[str, Tuple[torch.Tensor, torch
         del _LORA_CACHE[old_k]
     _LORA_CACHE[ck] = (pairs, scale)
     return pairs, scale
+
+
+def _profile_encode(fn):
+    """One bounded torch.profiler pass around a single conditioning encode.
+
+    Opt-in through the environment, read at call time so the switch needs no
+    restart: RIVERFIELD_TE_PROFILE=1 and RIVERFIELD_TE_PROFILE_PATH=<trace.json>.
+    Kernel trace only by default: no shapes, no memory, no stack, no python frames,
+    and exactly one export. Disabled, this is a plain call.
+    """
+    if os.environ.get("RIVERFIELD_TE_PROFILE") != "1":
+        return fn()
+    path = os.environ.get("RIVERFIELD_TE_PROFILE_PATH") or "/tmp/riverfield-te-trace.json"
+    import torch.profiler as _prof
+    # Kernel activity only. CPU activity records one buffer entry per dispatched op
+    # and, over a 100 s prefill on this machine, grew to tens of GB of RAM: that is
+    # what forced the 2026-12-12 profile run into the resource guard. Ask for it
+    # explicitly (RIVERFIELD_TE_PROFILE_CPU=1) and only on a workload you can bound.
+    acts = []
+    if torch.cuda.is_available():
+        acts.append(_prof.ProfilerActivity.CUDA)
+    if os.environ.get("RIVERFIELD_TE_PROFILE_CPU") == "1":
+        acts.insert(0, _prof.ProfilerActivity.CPU)
+    if not acts:
+        return fn()
+    started = time.perf_counter()
+    with _prof.profile(activities=acts, record_shapes=False, profile_memory=False,
+                       with_stack=False, with_modules=False) as prof:
+        out = fn()
+    try:
+        printed = prof.key_averages().table(sort_by="self_device_time_total", row_limit=25)
+    except Exception:  # noqa: BLE001 - older/newer torch naming
+        printed = prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=25)
+    print(f"[Plato's Key] TE profile written to {path} after {time.perf_counter() - started:.1f}s\n{printed}")
+    prof.export_chrome_trace(path)
+    return out
 
 
 def _lora_delta_hook(a_cpu: torch.Tensor, b_cpu: torch.Tensor, sc: float,
@@ -1154,7 +1191,7 @@ class PlatosKeyPatchCLIP:
                     csm = getattr(patched, "cond_stage_model", None)
                     vl_pairs = vis_lora_pairs if last_vision_active[0] else {}
                     with _override_extraction(), _apply_te_lora_hooks(csm, te_lora_pairs, te_lora_scale), _apply_vis_lora_hooks(csm, vl_pairs, vis_lora_scale), _capture_vision_embeds_info(csm):
-                        cond = orig_sched(*args, **kwargs)
+                        cond = _profile_encode(lambda: orig_sched(*args, **kwargs))
                     cond = _strip_bos_cond(cond)
                     if last_vision_active[0] and vision_proj is not None and captured_embeds_info[0]:
                         v_R, v_dm, v_tm = vision_proj
